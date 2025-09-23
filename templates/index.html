@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Air Quality Monitoring Dashboard</title>
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+     integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+     crossorigin=""/>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+     integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+     crossorigin=""></script>
+    
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div class="container">
+        <div class="controls-panel">
+            <header>
+                <h1>Air Quality Dashboard 🇮🇳</h1>
+                <p>Visualizing 7-day median concentrations of gaseous pollutants over India.</p>
+            </header>
+            
+            <div class="control-group">
+                <label for="pollutant-select">1. Select Pollutant</label>
+                <select id="pollutant-select"></select>
+            </div>
+            
+            <div class="control-group">
+                <label for="date-slider">2. Select Date</label>
+                <input type="range" id="date-slider" min="0" max="100" value="0" disabled>
+                <p id="selected-date-display">Select a pollutant to begin</p>
+            </div>
+
+            <div id="dashboard">
+                <h2>Health Advisory (National Avg)</h2>
+                <div id="status-indicator-wrapper">
+                    <div id="status-indicator" class="status-loading"></div>
+                    <span id="status-text">Loading...</span>
+                </div>
+                <p id="advice-text">Current data is being loaded. Please wait.</p>
+            </div>
+            
+            <div id="point-data-dashboard">
+                <h2>Point Data</h2>
+                <p id="point-instructions">Click on the map to query the pollution value at a specific location.</p>
+                <div id="point-results" class="hidden">
+                    <p>Coordinates: <strong id="point-coords">--</strong></p>
+                    <p>Value: <strong id="point-value">--</strong></p>
+                </div>
+            </div>
+        </div>
+
+        <div class="display-panel">
+            <div id="map"></div>
+            <div id="legend-container">
+                <img id="legend-image" src="" alt="Color scale legend">
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- DOM Element References ---
+        const pollutantSelect = document.getElementById('pollutant-select');
+        const dateSlider = document.getElementById('date-slider');
+        const dateDisplay = document.getElementById('selected-date-display');
+        const legendImage = document.getElementById('legend-image');
+        const statusIndicator = document.getElementById('status-indicator');
+        const statusText = document.getElementById('status-text');
+        const adviceText = document.getElementById('advice-text');
+        const pointInstructions = document.getElementById('point-instructions');
+        const pointResults = document.getElementById('point-results');
+        const pointCoords = document.getElementById('point-coords');
+        const pointValue = document.getElementById('point-value');
+
+        let availableData = {};
+        let currentPollutantDates = [];
+        let map;
+        let imageOverlay = null;
+        let geojsonLayer = null;
+        let clickMarker = null;
+
+        // --- Event Listeners ---
+        document.addEventListener('DOMContentLoaded', initializeDashboard);
+        pollutantSelect.addEventListener('change', handlePollutantChange);
+        dateSlider.addEventListener('input', () => {
+             const selectedDate = currentPollutantDates[dateSlider.value];
+             dateDisplay.textContent = `Date: ${selectedDate}`;
+        });
+        dateSlider.addEventListener('change', updateMapAndDashboard);
+
+
+        // --- Functions ---
+        function initializeDashboard() {
+            // Initialize Leaflet Map
+            map = L.map('map').setView([20.5937, 78.9629], 5);
+
+            // 1. Add the base map layer with roads but WITHOUT labels
+            L.tileLayer('https://{s}.basemaps.cartocdn.com/voyager_nolabels/{z}/{x}/{y}{r}.png', {
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
+                subdomains: 'abcd',
+                maxZoom: 19
+            }).addTo(map);
+
+            // 2. Create dedicated map "panes" for ordering layers
+            map.createPane('boundaries');
+            map.getPane('boundaries').style.zIndex = 600;
+            map.getPane('boundaries').style.pointerEvents = 'none';
+            
+            map.createPane('labels');
+            map.getPane('labels').style.zIndex = 650;
+            map.getPane('labels').style.pointerEvents = 'none';
+
+            // 3. Add the "labels-only" tile layer to the labels pane
+            L.tileLayer('https://{s}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}{r}.png', {
+                subdomains: 'abcd',
+                maxZoom: 19,
+                pane: 'labels'
+            }).addTo(map);
+
+            fetchAvailableData();
+            map.on('click', handleMapClick);
+        }
+
+        async function fetchAvailableData() {
+            try {
+                const response = await fetch('/api/available_data');
+                availableData = await response.json();
+                pollutantSelect.innerHTML = '<option value="" disabled selected>-- Choose --</option>';
+                Object.keys(availableData).forEach(p => pollutantSelect.add(new Option(p, p)));
+            } catch (error) {
+                console.error("Initialization Error:", error);
+                dateDisplay.textContent = "Error loading data.";
+            }
+        }
+
+        async function handlePollutantChange() {
+            const selectedPollutant = pollutantSelect.value;
+            if (!selectedPollutant) return;
+            currentPollutantDates = availableData[selectedPollutant];
+            
+            dateSlider.max = currentPollutantDates.length - 1;
+            dateSlider.value = dateSlider.max;
+            dateSlider.disabled = false;
+            
+            await updateMapAndDashboard();
+            updateLegend(selectedPollutant);
+            loadBoundaries();
+        }
+
+        async function updateMapAndDashboard() {
+            const pollutant = pollutantSelect.value;
+            const date = currentPollutantDates[dateSlider.value];
+            dateDisplay.textContent = `Date: ${date}`;
+
+            try {
+                const response = await fetch(`/api/image_data/${pollutant}/${date}`);
+                if (!response.ok) throw new Error(`Server error: ${response.statusText}`);
+                const data = await response.json();
+                if(data.error) throw new Error(data.error);
+
+                if (imageOverlay) map.removeLayer(imageOverlay);
+                
+                // Add the pollution data layer with semi-transparency
+                imageOverlay = L.imageOverlay(data.image_src, data.bounds, { opacity: 0.75 }).addTo(map);
+                
+                map.fitBounds(data.bounds);
+                
+                updateHealthDashboard(pollutant, data.health_value);
+                
+            } catch (error) {
+                console.error("Error fetching image data:", error);
+                alert("Could not load map data. Please check the console for details.");
+            }
+        }
+        
+        async function loadBoundaries() {
+            if (geojsonLayer) map.removeLayer(geojsonLayer);
+            
+            const response = await fetch("{{ url_for('static', filename='geojson/india_states.geojson') }}");
+            const data = await response.json();
+
+            // Place the boundaries in their dedicated pane
+            geojsonLayer = L.geoJson(data, {
+                style: {
+                    color: "#ff0000",      // Use bright red for high visibility
+                    weight: 2,             // Make lines thicker
+                    opacity: 1,            // Make lines fully opaque
+                    fillOpacity: 0.0,      // Don't fill the states
+                    interactive: false
+                },
+                pane: 'boundaries'
+            }).addTo(map);
+        }
+        
+        async function handleMapClick(e) {
+            const lat = e.latlng.lat;
+            const lon = e.latlng.lng;
+            const pollutant = pollutantSelect.value;
+            const date = currentPollutantDates[dateSlider.value];
+
+            if (!pollutant || !date) return;
+
+            if (clickMarker) map.removeLayer(clickMarker);
+            clickMarker = L.marker([lat, lon]).addTo(map);
+            
+            const response = await fetch(`/api/query_point?lat=${lat}&lon=${lon}&pollutant=${pollutant}&date=${date}`);
+            const data = await response.json();
+            
+            pointInstructions.classList.add('hidden');
+            pointResults.classList.remove('hidden');
+            pointCoords.textContent = `${parseFloat(lat).toFixed(4)}, ${parseFloat(lon).toFixed(4)}`;
+            pointValue.textContent = data.value || 'N/A';
+        }
+
+        function updateLegend(pollutant) {
+            legendImage.src = `/api/legend/${pollutant}`;
+        }
+        
+        function updateHealthDashboard( pollutant, meanValue) {
+            const thresholds = {
+                'NO2': {'Good': 5e14, 'Moderate': 1.5e15, 'Unhealthy': 3e15},
+                'HCHO': {'Good': 5e14, 'Moderate': 1.5e15, 'Unhealthy': 3e15}
+            };
+            const config = thresholds[pollutant];
+            let status, advice;
+            if (meanValue < config.Good) { status = 'Good'; advice = 'National average air quality is satisfactory.'; } 
+            else if (meanValue < config.Moderate) { status = 'Moderate'; advice = 'National average may affect sensitive groups.'; } 
+            else if (meanValue < config.Unhealthy) { status = 'Unhealthy'; advice = 'National average may affect everyone.'; }
+            else { status = 'Very Unhealthy'; advice = 'Health alert: National average is very poor.'; }
+            statusIndicator.className = `status-${status.toLowerCase().replace(' ', '-')}`;
+            statusText.textContent = status;
+            adviceText.textContent = advice;
+        }
+
+    </script>
+</body>
+</html>
